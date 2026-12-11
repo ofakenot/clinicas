@@ -462,7 +462,7 @@ function renderCont(){
 
 function render(){header();subTabs();view==='clin'?renderClin():view==='med'?renderMed():view==='tirze'?renderTirze():renderCont();const sel=$('sub').querySelector('[aria-selected="true"]');if(sel&&$('sub').scrollWidth>$('sub').clientWidth)$('sub').scrollLeft=sel.offsetLeft-$('sub').clientWidth/2+sel.offsetWidth/2}
 
-document.querySelectorAll('.wtab').forEach(b=>{b.setAttribute('aria-selected',b.dataset.w===who);b.onclick=()=>{
+document.querySelectorAll('.wtab').forEach(b=>{b.setAttribute('aria-selected',b.dataset.w===who);if(who&&b.dataset.w&&b.dataset.w!==who)b.hidden=true;b.onclick=()=>{
   if(b.dataset.w===who)return;location.hash=b.dataset.w;if(!b.dataset.w)history.replaceState(null,'',location.pathname+location.search);location.reload();
 }});
 window.addEventListener('hashchange',()=>location.reload());

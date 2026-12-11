@@ -10,6 +10,13 @@ Uso:
   python3 tools/cofre.py unlock ENTRADA.html SAIDA.html     # trancada -> aberta (para editar)
   python3 tools/cofre.py check  ENTRADA.html                # testa a senha sem gravar nada
 
+Página dividida (Contatos Charles / Contatos Igor), uma senha para cada metade:
+  python3 tools/cofre.py lock2   ENTRADA.html SAIDA.html    # página completa -> duas metades trancadas
+  python3 tools/cofre.py unlock2 ENTRADA.html SAIDA.html    # duas metades -> página completa (para editar)
+As senhas vêm de COFRE_SENHA_CHARLES e COFRE_SENHA_IGOR (ou são pedidas no terminal).
+Cada número vai sempre para a mesma pessoa (owner()), então contatos novos se dividem sozinhos:
+basta editar a página completa e trancar de novo com lock2. A metade de um não contém os números do outro.
+
 A senha vem da variável de ambiente COFRE_SENHA ou é pedida no terminal.
 Nunca faça commit de uma página destrancada.
 """
@@ -68,10 +75,15 @@ LOADER = r"""
   function get(st){try{return st.getItem(K)}catch(e){return null}}
   function put(st,v){try{st.setItem(K,v)}catch(e){}}
   function del(st){try{st.removeItem(K)}catch(e){}}
-  async function open(pw){
+  async function open1(pw,Q){
     var base=await crypto.subtle.importKey('raw',new TextEncoder().encode(pw),'PBKDF2',false,['deriveKey']);
-    var key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b64(P.s),iterations:P.n,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['decrypt']);
-    var plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:b64(P.i)},key,b64(P.c));
+    var key=await crypto.subtle.deriveKey({name:'PBKDF2',salt:b64(Q.s),iterations:Q.n,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['decrypt']);
+    return crypto.subtle.decrypt({name:'AES-GCM',iv:b64(Q.i)},key,b64(Q.c));
+  }
+  async function open(pw){
+    var ks=P.k||[P],plain=null;
+    for(var j=0;j<ks.length&&!plain;j++){try{plain=await open1(pw,ks[j])}catch(e){}}
+    if(!plain)throw new Error('senha');
     var s=document.createElement('script');s.textContent=new TextDecoder().decode(plain);
     box.remove();document.body.appendChild(s);
   }
@@ -104,6 +116,126 @@ def get_password(confirm: bool) -> str:
     return pw
 
 
+DATA_NAMES = ("DATA", "CONT", "LEADS", "MED", "MED2", "TIRZE")
+PEOPLE = ("charles", "igor")
+WHO_RE = re.compile(r"let who='\w+';[^\n]*")
+
+
+def owner(number: str) -> str:
+    """Mesma regra do ownerOf() da página: FNV-1a do número nacional, par = charles, ímpar = igor."""
+    d = re.sub(r"\D", "", str(number))
+    if len(d) >= 12 and d.startswith("55"):
+        d = d[2:]
+    if len(d) == 10:
+        d = d[:2] + "9" + d[2:]
+    h = 2166136261
+    for ch in d:
+        h ^= ord(ch)
+        h = (h * 16777619) & 0xFFFFFFFF
+    return "igor" if h % 2 else "charles"
+
+
+def _literals(script: str):
+    dec = json.JSONDecoder()
+    out = {}
+    for name in DATA_NAMES:
+        i = script.index("const " + name + "=") + len(name) + 7
+        if script[i] == "(":
+            i += 1
+        value, end = dec.raw_decode(script, i)
+        out[name] = (i, end, value)
+    return out
+
+
+def _rebuild(script: str, values: dict) -> str:
+    spans = _literals(script)
+    for name in sorted(DATA_NAMES, key=lambda n: -spans[n][0]):
+        i, end, _ = spans[name]
+        script = script[:i] + json.dumps(values[name], ensure_ascii=False, separators=(",", ":")) + script[end:]
+    return script
+
+
+def split_script(script: str, who: str) -> str:
+    v = {n: val for n, (_, _, val) in _literals(script).items()}
+    mine = lambda n: owner(n) == who
+    out = {
+        "DATA": {k: [r for r in rows if mine(r["t"])] for k, rows in v["DATA"].items()},
+        "CONT": [r for r in v["CONT"] if mine(r[0])],
+        "LEADS": [t for t in v["LEADS"] if mine(t)],
+        "MED": [r for r in v["MED"] if mine(r[0])],
+        "MED2": {g: "".join(s[i:i + 9] for i in range(0, len(s), 9) if mine(g + s[i:i + 9])) for g, s in v["MED2"].items()},
+        "TIRZE": [r for r in v["TIRZE"] if mine(r[0])],
+    }
+    script = _rebuild(script, out)
+    script, n = WHO_RE.subn(f"let who='{who}';/*cofre:quem*/", script, count=1)
+    if n != 1:
+        raise SystemExit("Não achei a linha 'let who=' na página.")
+    return script
+
+
+def merge_scripts(parts: list) -> str:
+    vals = [{n: val for n, (_, _, val) in _literals(s).items()} for s in parts]
+    out = {"DATA": {}, "CONT": [], "LEADS": [], "MED": [], "MED2": {}, "TIRZE": []}
+    for v in vals:
+        for k, rows in v["DATA"].items():
+            out["DATA"].setdefault(k, []).extend(rows)
+        for n in ("CONT", "LEADS", "MED", "TIRZE"):
+            out[n].extend(v[n])
+        for g, s in v["MED2"].items():
+            out["MED2"][g] = out["MED2"].get(g, "") + s
+    script = _rebuild(parts[0], out)
+    return WHO_RE.sub("let who='charles';/*cofre:quem*/", script, count=1)
+
+
+def _encrypt(plain: str, password: str) -> dict:
+    salt, iv = os.urandom(16), os.urandom(12)
+    ct = AESGCM(derive(password, salt, ITERATIONS)).encrypt(iv, plain.encode("utf-8"), None)
+    return {"n": ITERATIONS, "s": base64.b64encode(salt).decode(), "i": base64.b64encode(iv).decode(),
+            "c": base64.b64encode(ct).decode()}
+
+
+def _decrypt(p: dict, password: str):
+    try:
+        return AESGCM(derive(password, base64.b64decode(p["s"]), int(p["n"]))).decrypt(
+            base64.b64decode(p["i"]), base64.b64decode(p["c"]), None).decode("utf-8")
+    except InvalidTag:
+        return None
+
+
+def lock2(text: str, passwords: dict) -> str:
+    if START in text:
+        raise SystemExit("A página já está trancada.")
+    scripts = list(SCRIPT_RE.finditer(text))
+    if len(scripts) != 1:
+        raise SystemExit(f"Esperava 1 <script> sem atributos com os dados; achei {len(scripts)}.")
+    m = scripts[0]
+    if passwords["charles"] == passwords["igor"]:
+        raise SystemExit("As duas senhas precisam ser diferentes.")
+    keys = [dict(_encrypt(split_script(m.group(1), who), passwords[who])) for who in PEOPLE]
+    payload = json.dumps({"v": 2, "k": keys})
+    return text[:m.start()] + START + LOADER.replace("__DATA__", payload) + END + text[m.end():]
+
+
+def unlock2(text: str, passwords: dict) -> str:
+    block, data = BLOCK_RE.search(text), DATA_RE.search(text)
+    if not block or not data:
+        raise SystemExit("A página não está trancada (marcadores do cofre ausentes).")
+    p = json.loads(html.unescape(data.group(1)))
+    if "k" not in p:
+        raise SystemExit("Esta página tem uma senha só; use unlock.")
+    parts = {}
+    for who in PEOPLE:
+        for k in p["k"]:
+            plain = _decrypt(k, passwords[who])
+            if plain is not None:
+                parts[who] = plain
+                break
+        else:
+            raise SystemExit(f"Senha de {who} incorreta.")
+    full = merge_scripts([parts["charles"], parts["igor"]])
+    return text[:block.start()] + "<script>" + full + "</script>" + text[block.end():]
+
+
 def lock(text: str, password: str) -> str:
     if START in text:
         raise SystemExit("A página já está trancada.")
@@ -126,17 +258,16 @@ def unlock(text: str, password: str) -> str:
     if not block or not data:
         raise SystemExit("A página não está trancada (marcadores do cofre ausentes).")
     p = json.loads(html.unescape(data.group(1)))
-    try:
-        plain = AESGCM(derive(password, base64.b64decode(p["s"]), int(p["n"]))).decrypt(
-            base64.b64decode(p["i"]), base64.b64decode(p["c"]), None)
-    except InvalidTag:
-        raise SystemExit("Senha incorreta ou arquivo corrompido.")
-    return text[:block.start()] + "<script>" + plain.decode("utf-8") + "</script>" + text[block.end():]
+    for k in p.get("k", [p]):
+        plain = _decrypt(k, password)
+        if plain is not None:
+            return text[:block.start()] + "<script>" + plain + "</script>" + text[block.end():]
+    raise SystemExit("Senha incorreta ou arquivo corrompido.")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("acao", choices=["lock", "unlock", "check"])
+    ap.add_argument("acao", choices=["lock", "unlock", "check", "lock2", "unlock2"])
     ap.add_argument("entrada", type=Path)
     ap.add_argument("saida", type=Path, nargs="?")
     ap.add_argument("-v", "--verbose", action="store_true", help="mostra detalhes")
@@ -148,6 +279,18 @@ def main() -> int:
         text = a.entrada.read_text(encoding="utf-8")
     except OSError as e:
         raise SystemExit(f"Não consegui ler {a.entrada}: {e}")
+    if a.acao in ("lock2", "unlock2"):
+        pws = {}
+        for who in PEOPLE:
+            v = os.environ.get("COFRE_SENHA_" + who.upper()) or getpass.getpass(f"Senha de {who}: ")
+            if len(v) < MIN_PASSWORD:
+                raise SystemExit(f"A senha de {who} precisa ter pelo menos {MIN_PASSWORD} caracteres.")
+            pws[who] = v
+        out = lock2(text, pws) if a.acao == "lock2" else unlock2(text, pws)
+        a.saida.parent.mkdir(parents=True, exist_ok=True)
+        a.saida.write_text(out, encoding="utf-8")
+        print(f"{a.acao}: {a.entrada} -> {a.saida}")
+        return 0
     pw = get_password(confirm=a.acao == "lock")
     if a.acao == "check":
         unlock(text, pw)
